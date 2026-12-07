@@ -1,10 +1,13 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
-async function analyzeResumeWithAI(resumeText) {
+async function analyzeResumeWithAI(input) {
   console.log('=== AI ANALYZER SERVICE STARTED ===');
 
+  const resumeText = typeof input === 'string' ? input : input?.resumeText;
+  const pdfBuffer = typeof input === 'object' && input !== null ? input.pdfBuffer : null;
+
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!resumeText) throw new Error('Resume text is required for analysis');
+  if (!resumeText && !pdfBuffer) throw new Error('Resume text or PDF buffer is required for analysis');
   if (!apiKey) throw new Error('Gemini API key is not configured');
 
   const genAI = new GoogleGenerativeAI(apiKey);
@@ -18,8 +21,7 @@ async function analyzeResumeWithAI(resumeText) {
     ]),
   ];
 
-  const prompt = `
-You are an expert career coach. Analyze the following resume text.
+  const baseInstructions = `You are an expert career coach. Analyze the provided resume.
 
 CRITICAL INSTRUCTIONS:
 1. Respond ONLY with a JSON object, no extra text, markdown, or emojis.
@@ -30,13 +32,14 @@ CRITICAL INSTRUCTIONS:
   "strengths": ["strength1", "strength2", "strength3", "strength4"],
   "suggestion": "one actionable suggestion for improvement",
   "overallScore": 85
-}
+}`;
 
-Resume Text:
----
-${resumeText.substring(0, 15000)}
----
-`;
+  const contentPayload = resumeText
+    ? `${baseInstructions}\n\nResume Text:\n---\n${resumeText.substring(0, 15000)}\n---\n`
+    : [
+        { inlineData: { mimeType: 'application/pdf', data: pdfBuffer.toString('base64') } },
+        { text: baseInstructions },
+      ];
 
   try {
     let text = null;
@@ -57,7 +60,7 @@ ${resumeText.substring(0, 15000)}
           },
           { timeout: 20000 }
         );
-        const result = await model.generateContent(prompt, { timeout: 20000 });
+        const result = await model.generateContent(contentPayload, { timeout: 20000 });
         const response = await result.response;
         text = response.text();
         break;

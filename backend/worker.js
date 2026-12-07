@@ -39,12 +39,18 @@ async function process_resume(task) {
       throw new Error(`Resume file not found on disk or in database for resumeId: ${resumeId}`);
     }
 
-    const data = await pdf(dataBuffer);
-    const text = data.text?.trim();
-    if (!text) throw new Error('PDF text extraction returned empty content');
+    let extractedText = '';
+    try {
+      const data = await pdf(dataBuffer);
+      extractedText = data.text?.trim() || '';
+    } catch (parseErr) {
+      console.warn(`pdf-parse failed (${parseErr.message}), falling back to Gemini native PDF analysis.`);
+    }
 
-    console.log('Text extraction successful.');
-    const analysisJson = await analyzeResumeWithAI(text);
+    if (extractedText) console.log('Text extraction successful.');
+    const analysisJson = extractedText
+      ? await analyzeResumeWithAI(extractedText)
+      : await analyzeResumeWithAI({ pdfBuffer: dataBuffer });
     console.log('AI analysis successful.');
 
     await Analysis.create({ resumeId, analysisData: analysisJson, createdAt: new Date() });
