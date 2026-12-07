@@ -1,22 +1,22 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-
 async function analyzeResumeWithAI(resumeText) {
   console.log('=== AI ANALYZER SERVICE STARTED ===');
 
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!resumeText) throw new Error('Resume text is required for analysis');
-  if (!process.env.GEMINI_API_KEY) throw new Error('Gemini API key is not configured');
+  if (!apiKey) throw new Error('Gemini API key is not configured');
 
-  const model = genAI.getGenerativeModel({ 
-    model: "gemini-1.5-flash",
-    generationConfig: {
-      temperature: 0.1,
-      topP: 0.1,
-      topK: 1,
-      maxOutputTokens: 2048,
-    }
-  });
+  const genAI = new GoogleGenerativeAI(apiKey);
+  const primaryModel = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash';
+  const candidateModels = [
+    ...new Set([
+      primaryModel,
+      'gemini-3.5-flash-lite',
+      'gemini-3.6-flash',
+      'gemini-flash-latest',
+    ]),
+  ];
 
   const prompt = `
 You are an expert career coach. Analyze the following resume text.
@@ -39,9 +39,47 @@ ${resumeText.substring(0, 15000)}
 `;
 
   try {
-    const result = await model.generateContent(prompt);
-    const response = await result.response;
-    const text = response.text();
+    let text = null;
+    let lastError = null;
+
+    for (const modelName of candidateModels) {
+      try {
+        const model = genAI.getGenerativeModel(
+          {
+            model: modelName,
+            generationConfig: {
+              temperature: 0.1,
+              topP: 0.1,
+              topK: 1,
+              maxOutputTokens: 2048,
+              responseMimeType: 'application/json',
+            },
+          },
+          { timeout: 20000 }
+        );
+        const result = await model.generateContent(prompt, { timeout: 20000 });
+        const response = await result.response;
+        text = response.text();
+        break;
+      } catch (err) {
+        lastError = err;
+        const msg = err?.message || '';
+        const lower = msg.toLowerCase();
+        const shouldFallback =
+          msg.includes('503') ||
+          msg.includes('429') ||
+          msg.includes('404') ||
+          lower.includes('high demand') ||
+          lower.includes('not found') ||
+          lower.includes('no longer available') ||
+          lower.includes('timeout') ||
+          lower.includes('aborted');
+        if (!shouldFallback) throw err;
+        console.warn(`Model ${modelName} unavailable (${msg.split('\n')[0]}), trying fallback...`);
+      }
+    }
+
+    if (!text) throw lastError || new Error('Empty response from Gemini API');
 
     // Cleaning response to JSON
     let cleanedText = text
@@ -64,7 +102,26 @@ ${resumeText.substring(0, 15000)}
     const missingFields = requiredFields.filter(field => !(field in jsonResponse));
     if (missingFields.length > 0) throw new Error(`Missing required fields: ${missingFields.join(', ')}`);
 
-    return jsonResponse;
+    if (typeof jsonResponse.summary !== 'string' || !jsonResponse.summary.trim()) {
+      throw new Error('Invalid AI response: summary must be a non-empty string');
+    }
+    if (!Array.isArray(jsonResponse.strengths) || jsonResponse.strengths.length === 0) {
+      throw new Error('Invalid AI response: strengths must be a non-empty array');
+    }
+    if (typeof jsonResponse.suggestion !== 'string' || !jsonResponse.suggestion.trim()) {
+      throw new Error('Invalid AI response: suggestion must be a non-empty string');
+    }
+    const score = Number(jsonResponse.overallScore);
+    if (!Number.isFinite(score) || score < 0 || score > 100) {
+      throw new Error('Invalid AI response: overallScore must be a number between 0 and 100');
+    }
+
+    return {
+      summary: jsonResponse.summary.trim(),
+      strengths: jsonResponse.strengths.map((s) => String(s).trim()).filter(Boolean),
+      suggestion: jsonResponse.suggestion.trim(),
+      overallScore: Math.round(score),
+    };
   } catch (err) {
     console.error('AI Analysis Error:', err.message);
     throw new Error(`AI analysis failed: ${err.message}`);

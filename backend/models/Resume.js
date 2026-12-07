@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const ResumeSchema = new mongoose.Schema({
   originalName: { type: String, required: true },
   filePath: { type: String, required: true },
+  fileData: { type: Buffer },
   _createdBy: { type: String, required: true },
   status: { type: String, default: 'PENDING' },
   completedAt: { type: Date },

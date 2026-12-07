@@ -8,22 +8,36 @@ const routes = require('./routes');
 
 const app = express();
 const port = process.env.PORT || 8080;
+app.disable('x-powered-by');
 
 // Middleware
-app.use(cors());
+const defaultOrigins = ['https://techtoe.vercel.app', 'http://localhost:5173', 'http://127.0.0.1:5173'];
+const allowedOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',').map((origin) => origin.trim()).filter(Boolean)
+  : defaultOrigins;
+
+app.use(
+  cors({
+    origin: allowedOrigins,
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  })
+);
 app.use(express.json());
 
-// Connect DB
-connectDB();
-
-// Initialize Orkes client and pass to routes
+// Initialize DB, Orkes client, routes, and workers
 const initializeServer = async () => {
   try {
+    await connectDB();
+
     const orkesClient = await orkesConductorClient({
-      keyId: process.env.ORKES_KEY_ID,
-      keySecret: process.env.ORKES_KEY_SECRET,
-      serverUrl: process.env.ORKES_SERVER_URL,
+      keyId: process.env.ORKES_KEY_ID?.trim(),
+      keySecret: process.env.ORKES_KEY_SECRET?.trim(),
+      serverUrl: process.env.ORKES_SERVER_URL?.trim(),
     });
+    if (!orkesClient?.token) {
+      throw new Error('Orkes Conductor authentication failed (empty token). Check ORKES_KEY_ID, ORKES_KEY_SECRET, and ORKES_SERVER_URL.');
+    }
     console.log('✅ Orkes Conductor Client connected');
 
     // Make orkesClient available in routes
@@ -34,6 +48,13 @@ const initializeServer = async () => {
 
     // Routes
     app.use('/', routes);
+
+    // Fallback JSON error handler
+    app.use((err, req, res, next) => {
+      if (res.headersSent) return next(err);
+      console.error('Unhandled Express error:', err);
+      res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
+    });
 
     // Start server
     app.listen(port, () => {

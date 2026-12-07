@@ -9,7 +9,9 @@ const Resume = require('./models/Resume');
 async function fetch_file_path_from_mongo(task) {
   const { resumeId, _createdBy } = task.inputData;
   try {
-    let resume = resumeId ? await Resume.findById(resumeId) : await Resume.findOne({ _createdBy });
+    let resume = resumeId
+      ? await Resume.findById(resumeId).select('_id filePath')
+      : await Resume.findOne({ _createdBy }).select('_id filePath');
     if (!resume || !resume.filePath) throw new Error('Resume not found or filePath missing');
 
     return { status: 'COMPLETED', outputData: { filePath: resume.filePath, resumeId: resume._id.toString() } };
@@ -23,9 +25,20 @@ async function process_resume(task) {
   const { filePath, resumeId } = task.inputData;
 
   try {
-    if (!filePath || !fs.existsSync(filePath)) throw new Error(`File not found at path: ${filePath}`);
+    let dataBuffer = null;
+    if (filePath && fs.existsSync(filePath)) {
+      dataBuffer = await fs.promises.readFile(filePath);
+    } else if (resumeId) {
+      const resumeDoc = await Resume.findById(resumeId).select('fileData');
+      if (resumeDoc?.fileData) {
+        dataBuffer = resumeDoc.fileData;
+      }
+    }
 
-    const dataBuffer = fs.readFileSync(filePath);
+    if (!dataBuffer || dataBuffer.length === 0) {
+      throw new Error(`Resume file not found on disk or in database for resumeId: ${resumeId}`);
+    }
+
     const data = await pdf(dataBuffer);
     const text = data.text?.trim();
     if (!text) throw new Error('PDF text extraction returned empty content');
@@ -40,8 +53,14 @@ async function process_resume(task) {
     return { status: 'COMPLETED', outputData: { status: 'Success', message: 'Resume processed', resumeId } };
   } catch (err) {
     console.error('Resume processing failed:', err);
-    await Resume.findByIdAndUpdate(resumeId, { status: 'FAILED', error: err.message, failedAt: new Date() }).catch(() => {});
+    if (resumeId) {
+      await Resume.findByIdAndUpdate(resumeId, { status: 'FAILED', error: err.message, failedAt: new Date() }).catch(() => {});
+    }
     return { status: 'COMPLETED', outputData: { status: 'Failure', message: err.message, resumeId } };
+  } finally {
+    if (filePath && fs.existsSync(filePath)) {
+      await fs.promises.unlink(filePath).catch(() => {});
+    }
   }
 }
 
@@ -51,7 +70,7 @@ function startWorkers(client) {
   const taskManager = new TaskManager(client, [
     { taskDefName: 'fetch_file_path_from_mongo', execute: fetch_file_path_from_mongo },
     { taskDefName: 'process_resume', execute: process_resume },
-  ], { logger: console, options: { concurrency: 5, pollInterval: 100 } });
+  ], { logger: console, options: { concurrency: 5, pollInterval: 1000 } });
 
   taskManager.startPolling();
   console.log('=== WORKERS READY AND POLLING ===');

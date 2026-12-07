@@ -11,89 +11,157 @@ interface AnalysisData {
   overallScore: number;
 }
 
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_POLL_ATTEMPTS = 40; // 40 * 3s = 120s max wait
+
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? 'http://localhost:8080' : 'https://techtoe.onrender.com')
+).replace(/\/+$/, '');
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (axios.isAxiosError(err)) {
+    const data = err.response?.data as { error?: string; message?: string } | undefined;
+    if (data?.error) return data.error;
+    if (data?.message) return data.message;
+    if (err.code === 'ECONNABORTED') {
+      return 'Request timed out while contacting the analysis server.';
+    }
+    if (err.response?.status === 503) {
+      return 'Analysis server is currently unavailable (503). Please try again shortly.';
+    }
+    if (!err.response) {
+      return 'Unable to reach the analysis server. Please check your connection or backend status.';
+    }
+    return `${fallback} (HTTP ${err.response.status})`;
+  }
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
 const App: React.FC = () => {
   const [file, setFile] = useState<File | null>(null);
   const [status, setStatus] = useState<'idle' | 'uploading' | 'analyzing' | 'completed' | 'error'>('idle');
   const [analysisResult, setAnalysisResult] = useState<AnalysisData | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [dragActive, setDragActive] = useState(false);
-  const [progress, setProgress] = useState(0); // <-- Progress state
+  const [progress, setProgress] = useState(0);
   const pollingInterval = useRef<number | null>(null);
-  const API_BASE_URL = 'https://techtoe.onrender.com';
 
-
-  useEffect(() => {
-    return () => {
-      if (pollingInterval.current) clearInterval(pollingInterval.current);
-    };
-  }, []);
-
-  // Progress bar animation
-  useEffect(() => {
-    let interval: number;
-    if (status === 'uploading' || status === 'analyzing') {
-      setProgress(0);
-      interval = window.setInterval(() => {
-        setProgress((prev) => {
-          if (prev >= 95) return prev; // stop at 95% until completed
-          return prev + Math.random() * 5;
-        });
-      }, 300);
-    } else if (status === 'completed' || status === 'error') {
-      setProgress(100); // complete
+  const stopPolling = () => {
+    if (pollingInterval.current !== null) {
+      clearInterval(pollingInterval.current);
+      pollingInterval.current = null;
     }
-    return () => clearInterval(interval);
+  };
+
+  useEffect(() => stopPolling, []);
+
+  // Smooth progress bar animation without resetting between uploading -> analyzing
+  useEffect(() => {
+    if (status === 'uploading' || status === 'analyzing') {
+      const interval = window.setInterval(() => {
+        setProgress((prev) => (prev >= 95 ? prev : Math.min(95, prev + Math.random() * 5)));
+      }, 300);
+      return () => clearInterval(interval);
+    }
+    if (status === 'completed' || status === 'error') {
+      setProgress(100);
+    }
   }, [status]);
 
   const handleFileChange = (f: File) => {
+    stopPolling();
+    setAnalysisResult(null);
+    setProgress(0);
+
+    const isPdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
+      setFile(null);
+      setStatus('error');
+      setErrorMessage('Please select a valid PDF file (.pdf).');
+      return;
+    }
+    if (f.size === 0) {
+      setFile(null);
+      setStatus('error');
+      setErrorMessage('The selected PDF file is empty.');
+      return;
+    }
+    if (f.size > MAX_FILE_SIZE_BYTES) {
+      setFile(null);
+      setStatus('error');
+      setErrorMessage('File size exceeds the 10 MB limit.');
+      return;
+    }
+
     setFile(f);
     setStatus('idle');
-    setAnalysisResult(null);
     setErrorMessage('');
-    setProgress(0);
-    if (pollingInterval.current) clearInterval(pollingInterval.current);
   };
 
   const handleUploadAndAnalyze = async () => {
     if (!file) {
+      setStatus('error');
       setErrorMessage('Please select a PDF file.');
       return;
     }
 
+    stopPolling();
+    setProgress(5);
+    setErrorMessage('');
+    setAnalysisResult(null);
     setStatus('uploading');
+
     const formData = new FormData();
     formData.append('resume', file);
 
     try {
-      const uploadRes = await axios.post<{ resumeId: string }>(`${API_BASE_URL}/upload`, formData);
+      const uploadRes = await axios.post<{ resumeId: string }>(`${API_BASE_URL}/upload`, formData, {
+        timeout: 30000,
+      });
       const resumeId = uploadRes.data.resumeId;
+      if (!resumeId) {
+        throw new Error('Server did not return a resumeId.');
+      }
 
-      await axios.post(`${API_BASE_URL}/analyze`, { resumeId });
+      setProgress((prev) => Math.max(prev, 35));
+      await axios.post(`${API_BASE_URL}/analyze`, { resumeId }, { timeout: 15000 });
       setStatus('analyzing');
 
+      let attempts = 0;
       pollingInterval.current = window.setInterval(async () => {
+        attempts += 1;
+        if (attempts > MAX_POLL_ATTEMPTS) {
+          stopPolling();
+          setErrorMessage('Analysis timed out. Please try again.');
+          setStatus('error');
+          return;
+        }
+
         try {
           const statusRes = await axios.get<{ status: string; data?: AnalysisData; message?: string }>(
-            `${API_BASE_URL}/analysis/status/${resumeId}`
+            `${API_BASE_URL}/analysis/status/${resumeId}`,
+            { timeout: 10000 }
           );
 
-          if (statusRes.data.status === 'COMPLETED') {
-            setAnalysisResult(statusRes.data.data || null);
+          if (statusRes.data.status === 'COMPLETED' && statusRes.data.data) {
+            stopPolling();
+            setAnalysisResult(statusRes.data.data);
             setStatus('completed');
-            if (pollingInterval.current) clearInterval(pollingInterval.current);
           } else if (statusRes.data.status === 'FAILED') {
+            stopPolling();
             setErrorMessage(statusRes.data.message || 'Analysis failed.');
             setStatus('error');
-            if (pollingInterval.current) clearInterval(pollingInterval.current);
           }
-        } catch {
-          setErrorMessage('Could not fetch analysis status.');
+        } catch (pollErr) {
+          stopPolling();
+          setErrorMessage(extractErrorMessage(pollErr, 'Could not fetch analysis status.'));
           setStatus('error');
-          if (pollingInterval.current) clearInterval(pollingInterval.current);
         }
       }, 3000);
-    } catch {
-      setErrorMessage('File upload failed.');
+    } catch (uploadErr) {
+      stopPolling();
+      setErrorMessage(extractErrorMessage(uploadErr, 'File upload failed.'));
       setStatus('error');
     }
   };
@@ -118,22 +186,48 @@ const App: React.FC = () => {
     if (!analysisResult) return;
 
     const doc = new jsPDF();
+    const marginX = 14;
+    const maxWidth = doc.internal.pageSize.getWidth() - marginX * 2;
+    const pageHeight = doc.internal.pageSize.getHeight();
+    let y = 20;
+
+    const writeWrapped = (text: string, x: number, lineHeight = 6) => {
+      const lines = doc.splitTextToSize(text, maxWidth - (x - marginX)) as string[];
+      for (const line of lines) {
+        if (y > pageHeight - 16) {
+          doc.addPage();
+          y = 20;
+        }
+        doc.text(line, x, y);
+        y += lineHeight;
+      }
+    };
+
     doc.setFontSize(18);
-    doc.text('AI Resume Analysis', 14, 20);
+    doc.text('AI Resume Analysis', marginX, y);
+    y += 12;
+
     doc.setFontSize(12);
-    doc.text(`Summary: ${analysisResult.summary}`, 14, 35);
+    writeWrapped(`Summary: ${analysisResult.summary}`, marginX);
+    y += 4;
 
-    doc.text('Strengths:', 14, 50);
-    analysisResult.strengths.forEach((s, i) => {
-      doc.text(`- ${s}`, 18, 58 + i * 8);
+    doc.text('Strengths:', marginX, y);
+    y += 7;
+    analysisResult.strengths.forEach((s) => {
+      writeWrapped(`- ${s}`, marginX + 4);
     });
+    y += 4;
 
-    const suggestionStartY = 58 + analysisResult.strengths.length * 8 + 10;
-    doc.text('Suggestion:', 14, suggestionStartY);
-    doc.text(analysisResult.suggestion, 18, suggestionStartY + 8);
+    doc.text('Suggestion:', marginX, y);
+    y += 7;
+    writeWrapped(analysisResult.suggestion, marginX + 4);
+    y += 6;
 
-    const scoreY = suggestionStartY + 28;
-    doc.text(`Overall Score: ${analysisResult.overallScore} / 100`, 14, scoreY);
+    if (y > pageHeight - 16) {
+      doc.addPage();
+      y = 20;
+    }
+    doc.text(`Overall Score: ${analysisResult.overallScore} / 100`, marginX, y);
 
     doc.save('resume_analysis.pdf');
   };
@@ -157,9 +251,12 @@ const App: React.FC = () => {
           <span className="text-gray-500">{file ? file.name : 'Drag & drop a PDF or click to upload'}</span>
           <input
             type="file"
-            accept=".pdf"
+            accept=".pdf,application/pdf"
             className="hidden"
-            onChange={(e) => e.target.files && handleFileChange(e.target.files[0])}
+            onChange={(e) => {
+              if (e.target.files?.[0]) handleFileChange(e.target.files[0]);
+              e.target.value = '';
+            }}
           />
         </label>
         <button
@@ -169,7 +266,11 @@ const App: React.FC = () => {
         >
           {status === 'uploading' || status === 'analyzing' ? 'Processing...' : 'Upload & Analyze'}
         </button>
-        {status === 'error' && <p className="text-red-500 font-medium">{errorMessage}</p>}
+        {status === 'error' && (
+          <p role="alert" className="text-red-500 font-medium">
+            {errorMessage}
+          </p>
+        )}
 
         {/* Progress Bar */}
         {(status === 'uploading' || status === 'analyzing') && (
